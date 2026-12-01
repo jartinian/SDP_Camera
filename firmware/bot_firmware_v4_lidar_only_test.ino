@@ -12,6 +12,8 @@
   The Jetson's existing LiDAR clearance stops are NOT bypassed here.
   Restore the original firmware, or set the flag below to false and reflash,
   to restore the original ultrasonic MANUAL veto and MODE AUTO behavior.
+  Serial output fix: queue whole records and transmit bounded chunks, so
+  a diagnostic longer than the hardware TX space is not silently lost.
   Arduino-ESP32 core 3.x, ultrasonic sensing (front, left, right).
   Lead computer: Jetson over USB serial (115200). This firmware is the
   low-level layer: motors, encoders, sonar readings, short-range veto.
@@ -1173,13 +1175,52 @@ static void controlTick(uint32_t now) {
 // SERIAL OUTPUT
 // ============================================================
 
-static void emitLine(const char *line) {
-  // Avoid blocking the control loop when TX is full.
-  size_t n = strlen(line);
+// Main-loop-owned queue. Sensor task never writes serial output.
+// Keep control replies separate from low-priority telemetry admission:
+// a full telemetry budget still leaves 512 bytes for ACK/ERR/READY/PROFILE.
+static constexpr size_t SERIAL_TX_QUEUE_SIZE = 2048;
+static constexpr size_t SERIAL_TX_REPLY_RESERVE = 512;
+static constexpr size_t SERIAL_TX_CHUNK_SIZE = 64;
+static char serialTxQueue[SERIAL_TX_QUEUE_SIZE];
+static size_t serialTxHead = 0;
+static size_t serialTxTail = 0;
+static size_t serialTxCount = 0;
 
-  if (Serial.availableForWrite() >= static_cast<int>(n)) {
-    Serial.write(reinterpret_cast<const uint8_t *>(line), n);
+static void emitLine(const char *line) {
+  const size_t n = strlen(line);
+  const bool telemetry = !strncmp(line, "US|", 3) ||
+                         !strncmp(line, "DBG|", 4) ||
+                         !strncmp(line, "ODOM ", 5) ||
+                         !strncmp(line, "ENC ", 4) ||
+                         !strncmp(line, "STATE ", 6);
+  const size_t limit = telemetry
+      ? SERIAL_TX_QUEUE_SIZE - SERIAL_TX_REPLY_RESERVE
+      : SERIAL_TX_QUEUE_SIZE;
+
+  // Drop only complete records if the software queue is saturated.
+  // Never insert a partial line that could corrupt the next control reply.
+  if (n > limit || serialTxCount > limit - n) return;
+
+  for (size_t i = 0; i < n; ++i) {
+    serialTxQueue[serialTxHead] = line[i];
+    serialTxHead = (serialTxHead + 1) % SERIAL_TX_QUEUE_SIZE;
   }
+  serialTxCount += n;
+}
+
+static void serviceSerialTx() {
+  if (serialTxCount == 0) return;
+  const int available = Serial.availableForWrite();
+  if (available <= 0) return;
+
+  size_t n = min(serialTxCount, SERIAL_TX_QUEUE_SIZE - serialTxTail);
+  n = min(n, static_cast<size_t>(available));
+  n = min(n, SERIAL_TX_CHUNK_SIZE);
+  const size_t written = Serial.write(
+      reinterpret_cast<const uint8_t *>(serialTxQueue + serialTxTail), n);
+  const size_t consumed = min(written, n);
+  serialTxTail = (serialTxTail + consumed) % SERIAL_TX_QUEUE_SIZE;
+  serialTxCount -= consumed;
 }
 
 // ============================================================
@@ -1312,7 +1353,7 @@ static void publishDebug(uint32_t now) {
   snprintf(
       line, sizeof(line),
       "DBG|T:%lu|MODE:%s|DOING:%s|WHY:%s|F:%s|L:%s|R:%s|V:%.2f|W:%.2f|"
-      "PWM:%d/%d|AUTOEN:%d|ENC:%lld/%lld|LIDAR_ONLY:%d|SONAR_VETO:%d\n",
+      "PWM:%d/%d|AUTOEN:%d|ENC:%lld/%lld|TX_QUEUE:1|LIDAR_ONLY:%d|SONAR_VETO:%d\n",
       (unsigned long)now, modeName(), describeMove(), why,
       f, l, r, moveV, moveW, dutyLeft, dutyRight,
       autoEnabled ? 1 : 0, (long long)el, (long long)er,
@@ -1410,8 +1451,8 @@ static void processLine(char *line) {
   // STATUS: advertise the compiled profile before sensor telemetry.
   if (!strcmp(line, "STATUS")) {
     emitLine(Config::JETSON_LIDAR_ONLY_TEST
-        ? "PROFILE|LIDAR_ONLY:1|SONAR_VETO:0|CMD_TIMEOUT_MS:500|AUTO:DISABLED\n"
-        : "PROFILE|LIDAR_ONLY:0|SONAR_VETO:1|CMD_TIMEOUT_MS:500|AUTO:AVAILABLE\n");
+        ? "PROFILE|LIDAR_ONLY:1|SONAR_VETO:0|CMD_TIMEOUT_MS:500|AUTO:DISABLED|TX_QUEUE:1\n"
+        : "PROFILE|LIDAR_ONLY:0|SONAR_VETO:1|CMD_TIMEOUT_MS:500|AUTO:AVAILABLE|TX_QUEUE:1\n");
     publishTelemetry(millis());
     return;
   }
@@ -1611,7 +1652,7 @@ void setup() {
     emitLine("ERR sensor task creation failed\n");
   } else {
     emitLine(Config::JETSON_LIDAR_ONLY_TEST
-        ? "READY stopped; LIDAR_ONLY=1 SONAR_VETO=0; HELP lists commands\n"
+        ? "READY stopped; LIDAR_ONLY=1 SONAR_VETO=0 TX_QUEUE=1; HELP lists commands\n"
         : "READY stopped; HELP lists commands\n");
   }
 }
@@ -1622,6 +1663,7 @@ void setup() {
 
 void loop() {
   pollSerial();
+  serviceSerialTx();
 
   static uint32_t lastControl = 0;
   static uint32_t lastTelemetry = 0;
@@ -1655,5 +1697,6 @@ void loop() {
     publishDebug(now);
   }
 
+  serviceSerialTx();
   delay(1);
 }
