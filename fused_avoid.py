@@ -179,6 +179,12 @@ class FusedParams:
     use_odom: bool = False
     odom_timeout_s: float = 0.5
     use_tof: bool = False
+    # Optional ground-plane distance from the box bottom (disabled; it can
+    # only make the robot slow down or stop earlier, never declare clear).
+    use_ground_distance: bool = False
+    cam_height_m: float = 0.0
+    cam_tilt_down_deg: float = 0.0
+    cam_vfov_deg: float = 0.0
 
     def to_dict(self):
         data = asdict(self)
@@ -261,6 +267,9 @@ class FusedParams:
              'choose one heading source: use_encoder_heading or use_odom')
         need(not self.use_tof, 'use_tof: the ToF hook is not supported; firmware v4 sends no ToF '
                                'data and its units are unverified')
+        need(self.cam_height_m >= 0 and 0 <= self.cam_vfov_deg < 180
+             and -90 < self.cam_tilt_down_deg < 90,
+             'need cam_height_m >= 0, 0 <= cam_vfov_deg < 180, -90 < cam_tilt_down_deg < 90')
         if problems:
             raise ValueError('Invalid parameters: ' + '; '.join(problems))
 
@@ -494,6 +503,31 @@ def same_obstacle(old, new):
     return box_continuity(old, new)
 
 
+def ground_distance_active(p):
+    """Enabled only when asked for AND height, vertical FOV and a DOWNWARD tilt
+    are all set (the historical mount was tilted slightly upward)."""
+    return (p.use_ground_distance and p.cam_height_m > 0 and p.cam_vfov_deg > 0
+            and p.cam_tilt_down_deg > 0)
+
+
+def ground_distance_cm(bottom, p):
+    """Flat-floor pinhole estimate of the floor distance (cm) to a box bottom.
+
+    bottom is the box bottom as an image fraction (0 top, 1 bottom). Returns
+    None when disabled or when the ray does not meet the floor. Uncalibrated:
+    lens distortion, pitch/roll and objects not touching the floor make it
+    wrong, so it is only ever used to slow down or stop earlier.
+    """
+    if not ground_distance_active(p):
+        return None
+    half = math.radians(p.cam_vfov_deg) / 2.0
+    below_axis = math.atan((bottom - 0.5) * 2.0 * math.tan(half))
+    depression = math.radians(p.cam_tilt_down_deg) + below_axis
+    if depression <= math.radians(0.5):
+        return None
+    return 100.0 * p.cam_height_m / math.tan(depression)
+
+
 def camera_view(boxes, p):
     """Derived camera facts for one frame (all in image fractions)."""
     lo = p.corridor_left - p.corridor_pad
@@ -524,11 +558,12 @@ def camera_view(boxes, p):
     center = None
     if ahead:
         center = (min(b.left for b in ahead) + max(b.right for b in ahead)) / 2.0
+    distances = [d for d in (ground_distance_cm(b.bottom, p) for b in ahead) if d is not None]
     return SimpleNamespace(boxes=tuple(boxes), ahead=tuple(ahead), near=tuple(near),
                            close=tuple(close), exit_block=tuple(exit_block),
                            side_close=side_close,
                            gaps={'LEFT': gl[1] - gl[0], 'RIGHT': gr[1] - gr[0]},
-                           center=center, ground_cm=None)
+                           center=center, ground_cm=min(distances) if distances else None)
 
 
 # ----------------------------------------------------------------------------
@@ -1198,6 +1233,10 @@ class FusedController:
         if self.halt_reason:
             self.state = 'HALTED'
             return 0.0, 0.0, self.halt_reason + '_RESTART_TO_RETRY', True, None
+        if p.use_ground_distance and not ground_distance_active(p):
+            self.warn_once(now, 'GROUND_DISTANCE_DISABLED',
+                           message='use_ground_distance needs cam_height_m, cam_vfov_deg and a '
+                                   'downward cam_tilt_down_deg; it stays disabled')
         if (self.mot_rx is None and self.start_time is not None
                 and now - self.start_time >= p.motor_status_grace_s):
             self.warn_once(now, 'NO_MOTOR_STATUS',
@@ -2640,6 +2679,46 @@ def build_test_cases(property_sequences=300):
                     FusedParams.from_mapping(values)
             p = FusedParams.from_mapping({'stop_cm': 55, 'obstacle_classes': (0, 56)})
             self.assertEqual((p.stop_cm, p.obstacle_classes), (55.0, [0, 56]))
+
+        def test_ground_distance_geometry(self):
+            p = FusedParams.from_mapping({'use_ground_distance': True, 'cam_height_m': 0.15,
+                                          'cam_tilt_down_deg': 10.0, 'cam_vfov_deg': 60.0})
+            self.assertAlmostEqual(ground_distance_cm(0.5, p), 15.0 / math.tan(math.radians(10)))
+            self.assertAlmostEqual(ground_distance_cm(1.0, p), 15.0 / math.tan(math.radians(40)))
+            self.assertIsNone(ground_distance_cm(0.2, p))  # above the horizon
+            near, far = ground_distance_cm(0.9, p), ground_distance_cm(0.6, p)
+            self.assertLess(near, far)
+            for changes in ({'use_ground_distance': False}, {'cam_height_m': 0.0},
+                            {'cam_vfov_deg': 0.0}, {'cam_tilt_down_deg': 0.0},
+                            {'cam_tilt_down_deg': -5.0}):
+                q = FusedParams.from_mapping(dict(p.to_dict(), **changes))
+                self.assertIsNone(ground_distance_cm(0.9, q))
+
+        def test_ground_distance_only_slows_or_stops_earlier(self):
+            settings = {'use_ground_distance': True, 'cam_height_m': 0.15,
+                        'cam_tilt_down_deg': 10.0, 'cam_vfov_deg': 60.0}
+            far_box = dict(x=0.5, width=0.06, bottom=0.55, height=0.2)  # about 70 cm
+            rig = Rig(**settings)
+            rig.start()
+            rig.run(10)
+            rig.feed(boxes=[sim_box(**far_box)])
+            self.assertLess(rig.c.cam_view.ground_cm, rig.p.slow_cm)
+            self.assertEqual(rig.c.state, 'CAUTION')  # sonar alone says 300 cm
+            plain = Rig()
+            plain.start()
+            plain.run(10)
+            plain.feed(boxes=[sim_box(**far_box)])
+            self.assertEqual(plain.c.state, 'CRUISE')
+            rig = Rig(**settings)
+            rig.start()
+            rig.run(10)
+            out = rig.run(10, front=None, boxes=[sim_box(x=0.5, width=0.06, bottom=0.45,
+                                                         height=0.2)])
+            self.assertLessEqual(out[0], rig.p.unknown_front_speed)  # never declares clear
+            self.assertEqual(rig.c.sonar_status('FRONT', rig.now)[0], 'UNKNOWN')
+            rig = Rig(use_ground_distance=True)
+            rig.start()
+            self.assertIn('GROUND_DISTANCE_DISABLED', rig.names())
 
         def test_widest_gap_matches_preview(self):
             boxes = [Box(0, 0.30, 0.5, 0.40, 0.9, 0.9, 0.05)]
