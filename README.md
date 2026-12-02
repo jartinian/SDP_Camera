@@ -93,6 +93,15 @@ This publishes `std_msgs/msg/String` JSON on `/camera_observer/detections` and `
 
 The current shell's ROS domain is inherited; nothing modifies it. These are development observation messages, not a drop-in `vision_msgs` detector or sensor-fusion node. Timestamps are host receive times; no camera calibration, mounting TF, distance, bearing, or camera-to-LiDAR association is invented. See [the interface contract](docs/INTERFACES.md), including stale-input handling.
 
+## Fused camera + ultrasonic avoidance (separate node)
+
+`fused_avoid.py` is a separate, supervised ROS 2 avoidance node. It consumes these observations plus the ESP32 ultrasonic and motor-status topics from `camera_motor_bridge_usb_test.py`. It is log-only by default and publishes Twist only on `/camera_fused_avoid/preview_cmd`, and only with `--publish-preview` (launch `drive:=true`). It is a demonstration, not a certified safety system. Read [docs/FUSED_AVOIDANCE.md](docs/FUSED_AVOIDANCE.md) before using it: architecture, state machine, parameters, stopping budget, pre-flight checks, calibration and test procedure.
+
+```bash
+python3 fused_avoid.py --self-test
+ros2 launch launch/fused_avoid.launch.py bridge_sensors_only:=true   # sensors only, motors held at zero
+```
+
 ## Optional UART telemetry
 
 Prefer direct ROS observations on the central Jetson. A separate UART telemetry receiver can be used only with an explicitly selected, independently verified dedicated port:
