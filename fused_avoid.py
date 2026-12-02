@@ -639,6 +639,7 @@ class FusedController:
         self.obstacle_seen = False
         self.target_boxes = ()
         self.front_block_latch = False
+        self.front_block_by = None
         self.unblock_rot = 0.0
         self.rotate_used = 0.0
         self.arc_started = None
@@ -930,18 +931,23 @@ class FusedController:
         hard_front = front_eff is not None and front_eff < p.stop_cm
         fresh_close = ((front_kind == 'VALID' and front_cm < p.stop_cm)
                        or (cam.ground_cm is not None and cam.ground_cm < p.stop_cm))
-        # front_block_latch: after a front stop, stall or veto, forward motion
-        # needs a positive FRONT reading or real rotation (safety addition a).
+        # front_block_latch: after a front stop, forward motion needs a valid
+        # FRONT reading >= arc_min_front_cm or real commanded rotation. After a
+        # stall or veto the sonar already read clear, so only rotation releases
+        # it (safety addition a).
         if hard_front:
             if not self.front_block_latch:
-                self.event(now, 'FRONT_BLOCK_LATCHED', cm=front_eff)
+                self.event(now, 'FRONT_BLOCK_LATCHED', cm=front_eff, by='FRONT')
+                self.front_block_by = 'FRONT'
             if fresh_close or not self.front_block_latch:
                 self.unblock_rot = 0.0
             self.front_block_latch = True
         elif self.front_block_latch:
-            positive = front_kind == 'VALID' and front_eff is not None and front_eff >= p.arc_min_front_cm
+            positive = (self.front_block_by == 'FRONT' and front_kind == 'VALID'
+                        and front_eff is not None and front_eff >= p.arc_min_front_cm)
             if positive or self.unblock_rot >= p.unblock_rotate_s:
                 self.front_block_latch = False
+                self.front_block_by = None
                 self.event(now, 'FRONT_BLOCK_RELEASED',
                            by='FRONT_READING' if positive else 'ROTATION')
         selftest_ok = all(self.sonar[name].ever_valid for name in SONARS)
@@ -1246,9 +1252,9 @@ class FusedController:
             reason = 'STALL_STOP_REPLAN' if self.stall_pending else 'FIRMWARE_VETO_STOP_REPLAN'
             self.stall_pending = False
             self.veto_pending = None
-            if not self.front_block_latch:
-                self.event(now, 'FRONT_BLOCK_LATCHED', cm=None, by=reason)
+            self.event(now, 'FRONT_BLOCK_LATCHED', cm=None, by=reason)
             self.front_block_latch = True
+            self.front_block_by = 'STALL' if reason.startswith('STALL') else 'VETO'
             self.unblock_rot = 0.0
             self._ensure_maneuver(now, 'STALL' if reason.startswith('STALL') else 'VETO')
             self._enter(now, 'WAIT_BLOCKED')
@@ -1520,7 +1526,7 @@ class FusedController:
                        'ground_cm': view.ground_cm, 'duplicates': self.cam_duplicates},
             'motor': motor, 'heading': heading_info, 'side': self.side,
             'maneuver': None if self.maneuver is None else self.maneuver['id'],
-            'front_block_latch': self.front_block_latch,
+            'front_block_latch': self.front_block_by if self.front_block_latch else None,
             'rotate_used_s': round(self.rotate_used, 3),
             'selftest': {name: self.sonar[name].ever_valid for name in SONARS},
             'stalls': self.stall_total, 'halt_reason': self.halt_reason,
@@ -1902,11 +1908,17 @@ def main(argv=None):
     parser.add_argument('--self-test', action='store_true', help='Run logic tests without ROS.')
     parser.add_argument('--print-defaults', action='store_true',
                         help='Print the default parameters as JSON and exit.')
+    parser.add_argument('--synthetic-log', metavar='DIR',
+                        help='Write a scripted SIMULATED run log to DIR (for trying the '
+                             'replay/summary tools without a robot) and exit.')
     args = parser.parse_args(own)
     if args.self_test:
         return run_tests()
     if args.print_defaults:
         print(json.dumps(FusedParams().to_dict(), indent=2))
+        return 0
+    if args.synthetic_log:
+        print(synthetic_run(args.synthetic_log))
         return 0
     return run_node(args, ros_args)
 
@@ -2548,6 +2560,36 @@ def build_test_cases(property_sequences=300):
             out = rig.run(10, front=200.0)
             self.assertGreater(out[0], 0.0)
 
+        def test_stall_latch_released_only_by_rotation(self):
+            rig = Rig(commands_motors=True)
+            rig.start()
+            rig.run(5)
+            enc = [0, 0]
+
+            def dbg(r):
+                return sim_dbg(r.t_ms, pwm=(66, 66), enc=tuple(enc))
+            for _ in range(15):
+                out = rig.feed(dbg=dbg)
+                if out[3] == 'STALL_STOP_REPLAN':
+                    break
+            self.assertEqual(out[3], 'STALL_STOP_REPLAN')
+            rotation, first_forward = 0.0, None
+
+            def moving_dbg(r):
+                enc[0] += 4
+                enc[1] -= 4
+                return sim_dbg(r.t_ms, pwm=(-64, 64), enc=tuple(enc))
+            for _ in range(60):
+                out = rig.feed(front=300.0, dbg=moving_dbg)  # FRONT clear all the time
+                if out[0] > 0 and first_forward is None:
+                    first_forward = rotation
+                if out[0] == 0.0 and out[1] != 0.0:
+                    rotation += 0.1
+            self.assertIsNotNone(first_forward)
+            self.assertGreaterEqual(first_forward, rig.p.unblock_rotate_s)
+            released = [e for e in rig.events if e['event'] == 'FRONT_BLOCK_RELEASED']
+            self.assertEqual(released[-1]['by'], 'ROTATION')
+
         def test_log_only_has_no_stall_detection_or_budget(self):
             rig = Rig(commands_motors=False)
             dbg = lambda r: sim_dbg(r.t_ms, pwm=(66, 66), enc=(10, 10))
@@ -2625,22 +2667,28 @@ def build_test_cases(property_sequences=300):
 
 class Plant:
     """Tiny differential-drive model producing DBG encoder counts from the
-    commanded Twist (TEST ONLY: real heading comes from real encoders)."""
+    commanded Twist (TEST/SIMULATION ONLY: the node never derives heading
+    from commands; real heading comes from real encoders). `gain` maps
+    nominal command units to simulated m/s and rad/s."""
 
-    def __init__(self, params, gain=4.0):
+    def __init__(self, params, gain=4.0, track_width_m=0.4, counts_per_rev=36.0):
         self.p = params
         self.gain = gain
+        self.track = params.track_width_m or track_width_m
+        self.counts = params.counts_per_wheel_rev or counts_per_rev
         self.theta = 0.0
         self.enc = [0.0, 0.0]
+        self.frozen = False
 
     def advance(self, v, angular_z, dt):
         omega = angular_z * self.p.turn_sign * self.gain   # physical left-positive
         speed = v * self.gain
-        half = self.p.track_width_m / 2.0
-        per_count = math.pi * self.p.wheel_diameter_m / self.p.counts_per_wheel_rev
-        self.enc[0] += (speed - omega * half) * dt / per_count
-        self.enc[1] += (speed + omega * half) * dt / per_count
-        self.theta += omega * dt
+        half = self.track / 2.0
+        per_count = math.pi * self.p.wheel_diameter_m / self.counts
+        if not self.frozen:
+            self.enc[0] += (speed - omega * half) * dt / per_count
+            self.enc[1] += (speed + omega * half) * dt / per_count
+            self.theta += omega * dt
 
     def dbg(self, t_ms, moving):
         pwm = (65, 65) if moving else (0, 0)
@@ -2656,6 +2704,43 @@ def drive(rig, plant, n, **feed):
         out = rig.feed(dbg=plant.dbg(rig.t_ms + 100, moving), **feed)
         plant.advance(out[0], out[1], 0.1)
     return out
+
+
+def synthetic_run(log_dir, dt=0.1):
+    """Write a scripted, SIMULATED run through the real FusedRuntime logger.
+
+    Cruise, a camera obstacle (arc and pass), a sonar obstacle, a wheel stall
+    and a hard front stop. It exercises the replay and summary tools without
+    a robot; it is not robot data. Returns the log path."""
+    params = FusedParams()
+    runtime = FusedRuntime(params, commands_motors=True, log_dir=log_dir,
+                           argv=['fused_avoid.py', '--synthetic-log', str(log_dir)])
+    plant = Plant(params)
+    now, t_ms, seq, step = 1000.0, 20000, 0, 0
+    person = [sim_box(x=0.4, width=0.18, bottom=0.9, height=0.4, track_id=3)]
+    script = [(10, 300.0, 300.0, 300.0, [], False), (30, 300.0, 300.0, 300.0, [], False),
+              (6, 300.0, 300.0, 300.0, person, False), (80, 300.0, 300.0, 300.0, [], False),
+              (10, 80.0, 300.0, 40.0, [], False), (10, 300.0, 300.0, 40.0, [], False),
+              (60, 300.0, 300.0, 300.0, [], False), (20, 300.0, 300.0, 300.0, [], True),
+              (60, 300.0, 300.0, 300.0, [], False), (20, 45.0, 300.0, 300.0, [], False),
+              (60, 300.0, 300.0, 300.0, [], False)]
+    for count, front, left, right, boxes, frozen in script:
+        plant.frozen = frozen
+        for _ in range(count):
+            now += dt
+            t_ms += int(round(dt * 1000))
+            step += 1
+            runtime.ultrasonic(sim_ultrasonic(t_ms, front, left, right), now)
+            seq += 1
+            runtime.camera(sim_observation(seq, now - 0.002, boxes, session='synthetic'), now)
+            if step % 2 == 0:
+                v, w = runtime.controller.command[:2]
+                runtime.motor_status(plant.dbg(t_ms, v != 0.0 or w != 0.0), now)
+            v, w = runtime.tick(now)[0][:2]
+            plant.advance(v, w, dt)
+    path = runtime.logger.path
+    runtime.close()
+    return path
 
 
 def run_random_sequence(test, rng):
