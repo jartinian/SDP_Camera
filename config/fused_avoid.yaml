@@ -29,6 +29,8 @@ fused_avoid:
     side_min_cm: 25.0            # [FW] above the 18 cm turning veto; never turn or pass toward a side below this
     side_clear_cm: 45.0          # [FW] SIDE_SLOW_CM 45; the passed side counts as clear above this
     rotate_side_min_cm: 30.0     # [FW]+[CAD] above the 25 cm spin veto plus corner sweep; spin only if both sides are above this or unknown
+    side_stop_cm: 12.0           # [FLOOR] floor04: stop forward motion while LEFT or RIGHT reads below this
+    ignore_left_sonar: false     # [FLOOR] true treats LEFT as no echo (sensor misplaced); set in fused_avoid_robot.yaml
 
     # --- Speeds (nominal command units; calibrate) ---
     cruise_speed: 0.04           # [BRIDGE] within the 0.08 cap; ~PWM 69 [FW]

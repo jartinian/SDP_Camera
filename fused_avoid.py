@@ -104,6 +104,8 @@ class FusedParams:
     side_min_cm: float = 25.0
     side_clear_cm: float = 45.0
     rotate_side_min_cm: float = 30.0
+    side_stop_cm: float = 12.0
+    ignore_left_sonar: bool = False
     # Speeds (nominal command units, not calibrated).
     cruise_speed: float = 0.04
     avoid_speed: float = 0.025
@@ -221,6 +223,7 @@ class FusedParams:
         need(0 < self.rotate_front_min_cm < self.stop_cm < self.arc_min_front_cm
              <= self.slow_cm < self.clear_cm <= NO_ECHO_CM,
              'need 0 < rotate_front_min_cm < stop_cm < arc_min_front_cm <= slow_cm < clear_cm <= 400')
+        need(0 < self.side_stop_cm < self.side_min_cm, 'need 0 < side_stop_cm < side_min_cm')
         need(0 < self.side_min_cm <= self.rotate_side_min_cm < self.side_clear_cm,
              'need 0 < side_min_cm <= rotate_side_min_cm < side_clear_cm')
         need(self.sticky_close_s >= 0, 'sticky_close_s must be >= 0')
@@ -801,6 +804,9 @@ class FusedController:
         for name in SONARS:
             valid, cm = msg[name]
             s = self.sonar[name]
+            if name == 'LEFT' and p.ignore_left_sonar:
+                s.valid, s.cm, s.ever_valid = False, NO_ECHO_CM, True
+                continue
             s.valid = valid
             if valid:
                 s.cm = cm
@@ -971,6 +977,7 @@ class FusedController:
         # stall or veto the sonar already read clear, so only rotation releases
         # it (safety addition a).
         if hard_front:
+            self.release_since = None
             if not self.front_block_latch:
                 self.event(now, 'FRONT_BLOCK_LATCHED', cm=front_eff, by='FRONT')
                 self.front_block_by = 'FRONT'
@@ -978,8 +985,13 @@ class FusedController:
                 self.unblock_rot = 0.0
             self.front_block_latch = True
         elif self.front_block_latch:
-            positive = (self.front_block_by == 'FRONT' and front_kind == 'VALID'
-                        and front_eff is not None and front_eff >= p.arc_min_front_cm)
+            far_now = (self.front_block_by == 'FRONT' and front_kind == 'VALID'
+                       and front_eff is not None and front_eff >= p.arc_min_front_cm)
+            if not far_now:
+                self.release_since = None
+            elif getattr(self, 'release_since', None) is None:
+                self.release_since = now
+            positive = far_now and now - self.release_since >= p.clear_min_s
             if positive or self.unblock_rot >= p.unblock_rotate_s:
                 self.front_block_latch = False
                 self.front_block_by = None
@@ -992,6 +1004,9 @@ class FusedController:
             block = 'FRONT_STOP'
         elif self.front_block_latch:
             block = 'FRONT_BLOCK_LATCH'
+        elif any(sonar[n][0] in ('VALID', 'STICKY') and sonar[n][1] < p.side_stop_cm
+                 for n in ('LEFT', 'RIGHT')):
+            block = 'SIDE_TOO_CLOSE'
         elif cam.close:
             block = 'CAMERA_CLOSE'
         elif front_unknown and not selftest_ok:
@@ -1322,6 +1337,16 @@ class FusedController:
         if not sit.fwd_allowed:
             return 0.0, 0.0, 'CRUISE_HOLD_' + sit.fwd_block, False
         w = self._heading_hold(now, sit)
+        push = 0.0
+        for name, sign in (('RIGHT', 1.0), ('LEFT', -1.0)):
+            kind, cm = sit.sonar[name]
+            if kind in ('VALID', 'STICKY') and cm < p.side_clear_cm:
+                push += sign * (p.max_w if cm < p.side_min_cm
+                                else min(p.max_w, p.pass_gain * (p.side_clear_cm - cm)))
+        if push:
+            away = 'RIGHT' if push > 0 else 'LEFT'
+            return (min(sit.v_cap, p.avoid_speed), clamp(push, -p.max_w, p.max_w),
+                    'CRUISE_STEER_AWAY_FROM_' + away, False)
         if sit.front_kind == 'UNKNOWN':
             reason = 'CRUISE_UNKNOWN_FRONT'
         elif sit.cam.ahead:
@@ -1892,7 +1917,10 @@ def run_node(args, ros_args):
                     continue
                 text = f'{name} ' + json.dumps({k: v for k, v in event.items()
                                                  if k not in ('t', 'event')})
-                (self.get_logger().warn if name in WARN_EVENTS else self.get_logger().info)(text)
+                if name in WARN_EVENTS:
+                    self.get_logger().warning(text)
+                else:
+                    self.get_logger().info(text)
             if (state, reason) != self.last_line or now - self.last_log >= 1.0:
                 f, l, r = status['front'], status['left'], status['right']
                 cam = status['camera']

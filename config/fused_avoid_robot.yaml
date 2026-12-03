@@ -1,0 +1,122 @@
+# ROBOT TUNING from floor runs 01-04. Launch with params_file:=$PWD/config/fused_avoid_robot.yaml
+# stall_s is huge because the encoders do not count; latch_on_stale is false because of the camera warm-up frame.
+#
+# Parameters for fused_avoid.py (ROS 2 node name: fused_avoid).
+#
+#   python3 fused_avoid.py --ros-args --params-file config/fused_avoid.yaml
+#
+# Source tags: [FW] firmware/bot_firmware_v4_lidar_only_test.ino,
+# [BRIDGE] camera_motor_bridge_usb_test.py, [SPEC] Parallax #28962,
+# [CAD] CAD model, [HISTORICAL] older project reports, [INFERRED] engineering
+# judgement, [V9] person_avoid_demo_v9.py, [CAP] camera_avoid_preview.py,
+# [BUDGET] the stopping-distance budget in docs/FUSED_AVOIDANCE.md, [PROMPT] the
+# task specification. CAD/HISTORICAL/INFERRED values only pick conservative
+# defaults; none is a calibrated transform.
+#
+# Distances are cm from the sensor face. Speeds are NOMINAL firmware command
+# units (open-loop PWM), not measured m/s, until the calibration stage.
+# Write floats with a decimal point. tests/test_fused_config.py checks that
+# this file matches the defaults in fused_avoid.FusedParams.
+
+fused_avoid:
+  ros__parameters:
+    # --- Front distances (cm) ---
+    stop_cm: 35.0                # [FW]+[BUDGET] above the firmware forward veto 40+3+50*v (47 cm at the 0.08 bridge cap); covers 21.3 cm worst-case travel+braking with 2.35x margin
+    slow_cm: 75.0               # [PROMPT] slow down / enter CAUTION below this
+    clear_cm: 90.0              # [PROMPT] hysteresis: front counts as clear only above this
+    arc_min_front_cm: 50.0       # [INFERRED] curve while moving only above this; between stop_cm and this, rotate in place
+    rotate_front_min_cm: 20.0    # [CAD] the 45.9 x 46.6 cm shell's corners sweep ~10 cm when spinning; no spin below this
+    sticky_close_s: 2.0          # [PROMPT] a close reading that turns into VALID:0 stays close this long (angled walls)
+
+    # --- Side distances (cm, from the shell face) ---
+    side_min_cm: 25.0            # [FW] above the 18 cm turning veto; never turn or pass toward a side below this
+    side_clear_cm: 45.0          # [FW] SIDE_SLOW_CM 45; the passed side counts as clear above this
+    rotate_side_min_cm: 30.0     # [FW]+[CAD] above the 25 cm spin veto plus corner sweep; spin only if both sides are above this or unknown
+
+    # --- Speeds (nominal command units; calibrate) ---
+    cruise_speed: 0.04           # [BRIDGE] within the 0.08 cap; ~PWM 69 [FW]
+    avoid_speed: 0.025           # [PROMPT] ~PWM 66 [FW]
+    unknown_front_speed: 0.025   # [PROMPT] the only forward speed allowed with FRONT VALID:0
+    min_moving_speed: 0.02       # [FW] MIN_TRANSLATE_MPS 0.02; a forward command is 0 or at least this (~PWM 65)
+    max_v: 0.05                  # [BRIDGE] clamp, within the 0.08 bridge cap
+    max_w: 0.4                  # [PROMPT]+[BRIDGE] clamp, within the 0.4 bridge cap
+    arc_w: 0.35                   # [INFERRED] turn rate while curving around an obstacle
+    rotate_w: 0.2                # [V9] 0.15 turn plus margin; spin ~PWM 64 [FW], may be near breakaway
+    return_max_w: 0.15           # [INFERRED] RETURN_HEADING turn-rate limit
+    hold_max_w: 0.1              # [INFERRED] CRUISE heading-hold limit (only with measured heading)
+    pass_gain: 0.02              # [FW] like SIDE_REPEL_GAIN 0.02 halved; rad/s per cm inside side_clear_cm
+    heading_gain: 0.5            # [INFERRED] 1/s, RETURN_HEADING and heading hold
+    v_accel: 0.05                # [INFERRED] per s; increases are slew-limited
+    v_decel: 0.1                 # [INFERRED] per s; ordinary decreases (safety caps and hard stops act at once)
+    w_rate: 1.0                  # [INFERRED] per s per s
+    turn_sign: -1                # [V9] sign of angular.z that turns the robot physically LEFT; set by pre-flight check 3
+
+    # --- Freshness and latching ---
+    camera_timeout_s: 0.5        # [V9] FRAME_TIMEOUT, on the capture stamp
+    us_timeout_s: 0.5            # [BRIDGE] at least 3x the period measured with `ros2 topic hz /esp/ultrasonic_raw` (~0.1 s)
+    motor_status_timeout_s: 0.6  # [FW] 3x the 200 ms DBG period
+    motor_status_grace_s: 3.0    # [INFERRED] warn once if no DBG lines arrive by then
+    latch_on_stale: false         # [PROMPT] stale input that later recovers still needs a restart
+    require_motor_status: false  # [PROMPT] true: DBG lines are a required input (stale/malformed DBG stops)
+    require_sonar_selftest: true # [PROMPT] no motion until FRONT, LEFT and RIGHT have each read VALID:1 once
+    ignore_left_sonar: true
+    motor_malformed_halt_count: 3   # [PROMPT] malformed DBG lines within the window that latch a halt
+    motor_malformed_window_s: 10.0  # [PROMPT]
+
+    # --- Stall detection (needs bridge debug_serial:=true) ---
+    stall_s: 1000000.0                 # [PROMPT] covers the ~160 ms PWM ramp [FW]
+    stall_min_counts: 3          # [PROMPT]+[FW] fewer total encoder counts than this over stall_s is a stall
+    stall_count: 3               # [PROMPT] stalls within stall_window_s that latch a halt
+    stall_window_s: 60.0         # [PROMPT]
+
+    # --- Confirmation and timing ---
+    startup_camera_frames: 5     # [V9] fresh frames before anything else
+    side_confirm_n: 2            # [INFERRED] fresh evaluations agreeing on a side before turning
+    clear_samples_n: 3           # [PROMPT] N fresh ultrasonic samples (also heading samples in RETURN_HEADING)
+    clear_min_s: 0.4             # [FW] >= 2 FRONT pings (one every ~180 ms)
+    camera_clear_frames_m: 3     # [V9] M fresh camera frames
+    pass_k: 3                    # [PROMPT] K samples with the passed side clear
+    pass_time_s: 5.0             # [CAD]+[INFERRED] robot length 0.47 m at an unknown real speed; recalibrate
+    arc_max_s: 15.0              # [INFERRED] re-plan instead of circling forever
+    rotate_budget_s: 10.0         # [V9] accumulated commanded rotation per maneuver (motor mode only)
+    wait_dwell_s: 0.5            # [V9] STOP_DWELL before re-planning from WAIT_BLOCKED
+    unblock_rotate_s: 1.5        # [INFERRED] commanded rotation that releases the front-block latch
+    return_timeout_s: 10.0       # [INFERRED] give up returning to the saved heading after this
+    us_t_backstep_ms: 1000       # [BRIDGE]+[FW] T may step back ~180 ms between messages; more means an MCU reset
+
+    # --- Camera interpretation (image fractions; image-left = physical-left after --flip) ---
+    obstacle_classes: [0, 56, 60]   # [PROMPT] person, chair, dining table. Optional: 13 bench, 24 backpack, 28 suitcase, 57 couch, 58 potted plant
+    caution_on_cam_ahead: false  # [PROMPT] false: a far box in the corridor only caps speed; near/close boxes trigger CAUTION
+    cam_min_conf: 0.35           # [V9] CAUTION_CONFIDENCE
+    cam_min_area: 0.01           # [INFERRED] ignore tiny boxes (a box touching the bottom edge always counts)
+    cam_ground_bottom: 0.4       # [CAP] MIN_BOX_BOTTOM: boxes ending above this are elevated/far
+    corridor_left: 0.3           # [V9] PATH_LEFT
+    corridor_right: 0.7          # [V9] PATH_RIGHT
+    corridor_pad: 0.06           # [V9] PADDING / [CAP] BOX_MARGIN
+    arc_exit_pad: 0.08           # [INFERRED] extra width checked before leaving AVOID_ARC (diagonal blind spot)
+    min_gap: 0.22                # [V9] MIN_GAP / [CAP] MIN_GAP_WIDTH
+    gap_margin: 0.05             # [CAP] GAP_PREFERENCE_MARGIN
+    cam_near_bottom: 0.88         # [INFERRED] box bottom this low in the image counts as near
+    cam_near_area: 0.18           # [INFERRED] box this large counts as near
+    cam_close_area: 0.4         # [CAP] CLOSE_AREA: blocks forward motion
+    bottom_edge_frac: 0.98       # [PROMPT] a box touching the bottom edge counts as near (and blocks forward)
+
+    # --- Measured heading (optional; never from commanded velocities) ---
+    use_encoder_heading: false   # [PROMPT] needs counts_per_wheel_rev and track_width_m measured
+    counts_per_wheel_rev: 0.0    # [INFERRED] ~36 (144 positions [SPEC], A-rising only [FW]); 0 = unset, must be measured
+    wheel_diameter_m: 0.1524     # [SPEC] 6-inch tire (firmware's 0.065 is a placeholder)
+    track_width_m: 0.0           # 0 = unset; must be measured (firmware's 0.15 is a placeholder)
+    enc_left_sign: 1             # [FW] counts are signed; set so forward travel increases both
+    enc_right_sign: 1            # [FW] (firmware already applies RIGHT_ENCODER_SIGN=-1)
+    enc_swap: false              # [INFERRED] true if the ENC l/r channels are swapped
+    enc_max_jump: 50             # [INFERRED] counts per DBG line; more is rejected (~12 expected at full speed)
+    heading_tol_rad: 0.1         # [INFERRED] RETURN_HEADING done within this
+    use_odom: false              # [FW] firmware v4 sends no ODOM (and its geometry is a placeholder)
+    odom_timeout_s: 0.5          # [INFERRED]
+    use_tof: false               # [FW] no ToF in firmware v4; the hook refuses to enable
+
+    # --- Optional ground-plane distance (disabled) ---
+    use_ground_distance: false   # [HISTORICAL] camera ~15 cm high, tilted slightly UP: stays disabled
+    cam_height_m: 0.0            # must be measured; 0 = unset
+    cam_tilt_down_deg: 0.0       # must be measured and DOWNWARD (> 0); 0 = unset
+    cam_vfov_deg: 0.0            # vertical field of view of the configured mode; 0 = unset
